@@ -17,7 +17,7 @@
   <a href="https://github.com/zero8-root/provedead/actions/workflows/test.yml"><img alt="CI Tests" src="https://github.com/zero8-root/provedead/actions/workflows/test.yml/badge.svg"></a>
   <a href="https://github.com/zero8-root/provedead/actions/workflows/accuracy.yml"><img alt="Accuracy gate" src="https://github.com/zero8-root/provedead/actions/workflows/accuracy.yml/badge.svg"></a>
   <a href="https://github.com/marketplace/actions/provedead-read-only-scan"><img alt="GitHub Marketplace" src="https://img.shields.io/badge/GitHub%20Marketplace-Action-10b981?style=flat-square&logo=githubactions&logoColor=white"></a>
-  <a href="https://github.com/zero8-root/provedead/releases/latest"><img alt="version" src="https://img.shields.io/badge/version-0.6.0-0f172a?style=flat-square"></a>
+  <a href="https://github.com/zero8-root/provedead/releases/latest"><img alt="version" src="https://img.shields.io/badge/version-0.7.0-0f172a?style=flat-square"></a>
   <img alt="node" src="https://img.shields.io/badge/node-%3E%3D20-10b981?style=flat-square">
   <img alt="dependencies" src="https://img.shields.io/badge/dependencies-0-10b981?style=flat-square">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-334155?style=flat-square">
@@ -130,17 +130,17 @@ Measured on our neutral 22-file TypeScript/ESM fixture ([benchmarks/README.md](.
 - **Safety gate:** any `HIGH` finding is not a verified dead target, or any labeled live trap (dynamic `import()`, config dispatch, `new Worker(new URL())`, `package.json` `bin`/`exports`/scripts, `cd dir && node file`, `plugins/` paths, framework conventions, registry lookups) is rated `HIGH`.
 - **Recall gate:** fewer verified dead targets are found than in [baseline.json](./benchmarks/accuracy/baseline.json).
 
-| Corpus (pinned commit) | Mode | False `HIGH` | Verified dead found | Live traps kept from `HIGH` |
-| :--- | :--- | :---: | :---: | :---: |
-| Trap fixture (bundled) | fallback | **0** | 5/7 | 16/16 |
-| Trap fixture (bundled) | local `knip` | **0** | 7/7 | 16/16 |
-| `umami-software/umami` (`71b7be5`, 2,204 files) | fallback | **0** | 23/23 | 10/10 |
-| `louislam/uptime-kuma` (`345293f`, 967 files) | fallback | **0** | 5/5 | 8/8 |
-| `expressjs/express` (`43fca52`) | fallback | **0** | 3/3 | 6/6 |
-| `fastify/fastify` (`237b5e7`) | fallback | **0** | 3/3 | 6/6 |
-| `excalidraw/excalidraw` (`0d9da45`, 1,465 files) | fallback | **0** | 3/3 | 6/6 |
+| Corpus (pinned commit) | Mode | False `HIGH` | Verified dead found | Dead found at `HIGH` (auto-cuttable) | Live traps kept from `HIGH` |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| Trap fixture (bundled) | fallback | **0** | 5/7 | 3/7 | 16/16 |
+| Trap fixture (bundled) | local `knip` | **0** | 7/7 | 6/7 | 16/16 |
+| `umami-software/umami` (`71b7be5`, 2,204 files) | fallback | **0** | 23/23 | 20/23 | 10/10 |
+| `louislam/uptime-kuma` (`345293f`, 967 files) | fallback | **0** | 5/5 | 0/5 *(uses `import.meta.glob` → `UNKNOWN`)* | 8/8 |
+| `expressjs/express` (`43fca52`) | fallback | **0** | 3/3 | 3/3 | 6/6 |
+| `fastify/fastify` (`237b5e7`) | fallback | **0** | 3/3 | 3/3 | 14/14 |
+| `excalidraw/excalidraw` (`0d9da45`, 1,465 files) | fallback | **0** | 4/4 | 3/4 | 65/65 |
 
-Real repositories also get synthetic targets injected before scanning (an orphan, an isolated dead cycle, and live cycles reachable only through runtime paths), so every corpus exercises both sides of the gate. Full table: [benchmarks/accuracy/RESULTS.md](./benchmarks/accuracy/RESULTS.md). Reproduce with `npm run bench:accuracy`.
+Every scan finding in excalidraw, fastify and express at the pinned commit was audited by hand (whole-repo `git grep -w`, package `exports`, barrel re-exports, side-effect registration) and labeled: 30 dead and 89 live hand-verified labels across the corpus, plus the injected targets. Unused code in a package that exports `"./*"` (every file is a public subpath) is labeled live, not dead. Real repositories also get synthetic targets injected before scanning (an orphan, an isolated dead cycle, and live cycles reachable only through runtime paths), so every corpus exercises both sides of the gate. Full table: [benchmarks/accuracy/RESULTS.md](./benchmarks/accuracy/RESULTS.md). Reproduce with `npm run bench:accuracy`.
 
 > **What this caught:** the first run of this gate found that, with local `knip` installed, exports called through `registry[fnName]` were rated `HIGH`, so `--mode auto` could delete them. Fixed in `v0.6.0` (see [CHANGELOG](./CHANGELOG.md)). Static `HIGH` is still not a 100% production guarantee: the corpus measures what local analysis can prove, not external callers.
 
@@ -242,12 +242,12 @@ jobs:
   provedead-scan:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - run: npm ci # or pnpm/yarn/bun install so local analyzers are present
-      - uses: zero8-root/provedead@v0.6.0
+      - uses: zero8-root/provedead@v0.7.0
         with:
           post-pr-comment: 'true' # automatically skipped (non-fatal) on read-only fork/Dependabot PRs
           upload-artifact: 'true'
@@ -291,7 +291,7 @@ Any cut touching these paths is **blocked and reverted automatically** (exit cod
 | **Build, lint & configs** | `.provedead.json`, `tsconfig*`, `eslint*`, `biome.json`, `prettier*`, `babel*`, `vitest/jest/playwright/knip/next/vite/svelte/remix/tailwind/postcss/drizzle/tsup/esbuild` configs, `wrangler.*`, `prisma/schema.prisma` |
 | **CI, infra & migrations** | `.github/workflows/`, `Dockerfile`, `Makefile`, `.env*`, `migrations/`, `*_migrations/`, `alembic/` |
 
-**Runtime safety & verification layer (`v0.6.0`):**
+**Runtime safety & verification layer (`v0.7.0`):**
 
 - **Deterministic Confidence Engine + Runtime-Dispatch Path Guardrail (0 AI tokens):** `provedead scan` scores every candidate as `HIGH`, `MEDIUM`, `LOW`, or `UNKNOWN`, attaches module import impact (`imports`/`importedBy`), and caches unchanged repo scans in `.git/provedead-scan-cache.json`. Files inside runtime/registry convention directories (`plugins/`, `handlers/`, `webhooks/`, `jobs/`, `cron/`, `tasks/`, `listeners/`, `routes/`, `controllers/`, `workers/`) are automatically capped at `MEDIUM` (`NEEDS_REVIEW`) so `--mode auto` can never auto-delete DB- or registry-loaded code.
 - **Multi-Level Modes (`scan` / `assisted` / `auto`) & Confidence Lock:** Level 1 `scan` (including `scan --diff [base]`) is strictly read-only; Level 2 `assisted` (default) requires user review; Level 3 `auto` (`--mode auto`) mechanically refuses any cut without `--confidence HIGH` and blocks runtime-dispatch paths or framework-convention file deletions even if `--confidence HIGH` is passed. In **all** modes, `LOW` and `UNKNOWN` cuts are blocked (`exit 2`).
@@ -353,7 +353,7 @@ No. Default mode is Level 2 (`assisted`): it runs read-only `scan` first, shows 
 Static analysis cannot see inside your production database. `provedead` mitigates this in three layers: runtime-dispatch paths (`plugins/`, `handlers/`, `webhooks/`, `jobs/`, `cron/`, `routes/`, `controllers/`, `workers/`) are capped at `MEDIUM` (blocked from `--mode auto`), teams can lock custom folders permanently in `.provedead.json` `"protect"`, and every accepted cut sits in its own reversible atomic commit.
 
 **Does it work if my repo doesn't have `knip` or `eslint` installed?**
-Yes. For JS/TS repos without local `knip`/`eslint`, `provedead scan` falls back to its built-in zero-dependency graph & Tarjan SCC dead-cycle scanner across `git ls-files -z` (works with any folder layout, no `src/` required) and clearly marks the report as `FALLBACK`. For Python/Go/Rust without local tools installed, it reports `UNSCANNED` honestly instead of faking a clean result.
+Yes. For JS/TS repos without local `knip`/`eslint`, `provedead scan` falls back to its built-in zero-dependency graph & Tarjan SCC dead-cycle scanner across `git ls-files -z` (works with any folder layout, no `src/` required) and clearly marks the report as `FALLBACK`. In fallback mode a file is `HIGH` only with full proof: no importer, no mention of its path/name/stem in any tracked file, it exports something, it is not under a script/example/docs/convention directory or named like a default entry (`index`, `main`, `server`...), no convention-loading framework (Nuxt, Docusaurus, Expo Router, `@fastify/autoload`...) owns it, and no non-literal `import()`/`require()` can reach its directory. Anything short of that stays `MEDIUM` and the finding says why. Nested `package.json` files (monorepo workspaces) count as entrypoints for their own directory, and exports re-exported through a public package index (`export *`, `export { a } from`) are kept as public API. For Python/Go/Rust without local tools installed, it reports `UNSCANNED` honestly instead of faking a clean result.
 
 **Does `provedead` send my code anywhere or auto-update silently?**
 Never. `provedead` has `0` external dependencies, makes zero network requests, stores local history only in `~/.provedead/history.jsonl`, and only updates when you run your package/plugin manager (or opt into Claude Code's marketplace auto-update yourself).
@@ -371,17 +371,17 @@ npm run release:check     # every version string matches package.json and CHANGE
 Every release is built by [.github/workflows/release.yml](./.github/workflows/release.yml) only after the consistency check, the tests on Ubuntu and Windows, and the accuracy gate pass. The source tarball is a plain `git archive` of the tag with `SHA256SUMS` and a GitHub build-provenance attestation:
 
 ```bash
-gh release download v0.6.0 -R zero8-root/provedead -p 'provedead-*.tar.gz' -p SHA256SUMS
+gh release download v0.7.0 -R zero8-root/provedead -p 'provedead-*.tar.gz' -p SHA256SUMS
 sha256sum -c SHA256SUMS
-gh attestation verify provedead-0.6.0.tar.gz -R zero8-root/provedead
+gh attestation verify provedead-0.7.0.tar.gz -R zero8-root/provedead
 
 # Rebuild it yourself from the tag: the output is byte-identical to the published tarball
-git -c core.autocrlf=false archive --format=tar.gz --prefix=provedead-0.6.0/ v0.6.0 | sha256sum
+git -c core.autocrlf=false archive --format=tar.gz --prefix=provedead-0.7.0/ v0.7.0 | sha256sum
 ```
 
 What changed between versions, including every change to detection behavior, is in [CHANGELOG.md](./CHANGELOG.md).
 
-Runs 68 real-git integration tests ([tests/provedead.test.mjs](./tests/provedead.test.mjs)) on Ubuntu and Windows via GitHub Actions: `knip`-mode computed-key namespace dispatch (`registry[fnName]` → `LOW · KEEP_TRAP`), `package.json` script glob skipping & `cd`/`--cwd`/`--prefix` script path resolution, brace-depth `module.exports` key parsing (nested values & method shorthand), unclosed-quote (JSX apostrophe) unmasking, single-pass JS/TS literal masking (ignoring docs/code inside template strings), Storybook convention detection & auto-mode protection, structured `package.json` entrypoint & wildcard `exports` matching, exact 1-based declaration line numbers, case-insensitive & nested-symlink `--clean` hardening, strict CLI flag & `.provedead.json` validation (rejecting duplicate/valueless/malformed flags and trivial `|| true` commands), staged-new (`A `) backup rollback & collision protection, working local `knip`/`eslint` protected-path filtering & honest empty-stdout/exit-2 crash fallback, barrel `index.ts` / 1-char stem / `$`-identifier graph resolution, JSX self-closing & `if (...)`/`export default` regex lexer handling, Next.js App/Pages Router reserved-export & convention-file locking (`generateMetadata`, `register`, `GET`, `revalidate`, `manifest.ts`, `opengraph-image.tsx` → `LOW · KEEP_TRAP`), mechanical `--mode auto` runtime-dispatch & framework-convention deletion blocks even when `--confidence HIGH` is passed, `scan --diff` branch/PR scoping, `ci-report.mjs` HTML/Markdown escaping, `=false` booleans, Python/Go/Rust `--fail-on-dead`, and UTF-8/space CLI paths, `node:vm`-verified `board.html` XSS prevention & `.hta` rejection, lexer-aware `readJsonSafe()` preserving `**/*` globs & UTF-8 BOM, dirty-file & flag-keyed scan cache invalidation, monorepo subdirectory `init`/`scan`/`--protect`/`--files` parity, SHA-pinned GitHub Actions & fork-safe bot-scoped PR comment guards, plugin/marketplace/Gemini-extension & GitHub Action metadata validation, deterministic confidence classification (`HIGH`/`MEDIUM`/`LOW`/`UNKNOWN`) + module import impact, multi-level modes (`assisted`/`auto`), post-rollback `rollbackVerified` check, multi-step `verifySteps` pipelines with before/after receipt gates, zero-flag auto-detect (`npm`/`pnpm`/`yarn`/`bun`), non-ASCII UTF-8 & space-containing filename handling, staged `git rm`/`git mv` cuts, `SIGINT`/`SIGTERM` process-tree cleanup & atomic stale-lock recovery, upfront git identity validation & clean commit-error unstaging, Tarjan SCC dead-cycle detection, direct `shell: false` execution, git worktrees, and exact undo.
+Runs 40 fast unit and property tests for the JS/TS lexer, the `package.json`/workspace entry matcher and the fallback `HIGH` proof rules ([tests/unit/](./tests/unit/), including seeded fuzzing of the lexer's line-preservation invariants and a ReDoS guard for `exports` wildcards) plus 70 real-git integration tests ([tests/provedead.test.mjs](./tests/provedead.test.mjs)) on Ubuntu and Windows via GitHub Actions: `knip`-mode computed-key namespace dispatch (`registry[fnName]` → `LOW · KEEP_TRAP`), `package.json` script glob skipping & `cd`/`--cwd`/`--prefix` script path resolution, brace-depth `module.exports` key parsing (nested values & method shorthand), unclosed-quote (JSX apostrophe) unmasking, single-pass JS/TS literal masking (ignoring docs/code inside template strings), Storybook convention detection & auto-mode protection, structured `package.json` entrypoint & wildcard `exports` matching, exact 1-based declaration line numbers, case-insensitive & nested-symlink `--clean` hardening, strict CLI flag & `.provedead.json` validation (rejecting duplicate/valueless/malformed flags and trivial `|| true` commands), staged-new (`A `) backup rollback & collision protection, working local `knip`/`eslint` protected-path filtering & honest empty-stdout/exit-2 crash fallback, barrel `index.ts` / 1-char stem / `$`-identifier graph resolution, JSX self-closing & `if (...)`/`export default` regex lexer handling, Next.js App/Pages Router reserved-export & convention-file locking (`generateMetadata`, `register`, `GET`, `revalidate`, `manifest.ts`, `opengraph-image.tsx` → `LOW · KEEP_TRAP`), mechanical `--mode auto` runtime-dispatch & framework-convention deletion blocks even when `--confidence HIGH` is passed, `scan --diff` branch/PR scoping, `ci-report.mjs` HTML/Markdown escaping, `=false` booleans, Python/Go/Rust `--fail-on-dead`, and UTF-8/space CLI paths, `node:vm`-verified `board.html` XSS prevention & `.hta` rejection, lexer-aware `readJsonSafe()` preserving `**/*` globs & UTF-8 BOM, dirty-file & flag-keyed scan cache invalidation, monorepo subdirectory `init`/`scan`/`--protect`/`--files` parity, SHA-pinned GitHub Actions & fork-safe bot-scoped PR comment guards, plugin/marketplace/Gemini-extension & GitHub Action metadata validation, deterministic confidence classification (`HIGH`/`MEDIUM`/`LOW`/`UNKNOWN`) + module import impact, multi-level modes (`assisted`/`auto`), post-rollback `rollbackVerified` check, multi-step `verifySteps` pipelines with before/after receipt gates, zero-flag auto-detect (`npm`/`pnpm`/`yarn`/`bun`), non-ASCII UTF-8 & space-containing filename handling, staged `git rm`/`git mv` cuts, `SIGINT`/`SIGTERM` process-tree cleanup & atomic stale-lock recovery, upfront git identity validation & clean commit-error unstaging, Tarjan SCC dead-cycle detection, direct `shell: false` execution, git worktrees, and exact undo.
 
 ## License
 

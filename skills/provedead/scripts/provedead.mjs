@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * provedead v0.6.0 — Deterministic git & verification harness for safe dead-code cuts.
+ * provedead v0.7.0 — Deterministic git & verification harness for safe dead-code cuts.
  * Zero external dependencies (Node.js >= 20 ESM).
  */
 
@@ -23,10 +23,20 @@ import {
   writeFileSync
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fileHighBlocker, findLoaderScopes, loaderBlocker, repoHighBlocker } from './lib/orphan-proof.mjs';
+import { escapeRegExp, identifierRegex, lineNumberAt } from './lib/text.mjs';
+import { lexJsSource, splitTopLevelObjectEntries, stripJsComments } from './lib/js-lexer.mjs';
+import {
+  collectNestedPackages,
+  findConventionLoaders,
+  matchesNestedPackageEntry,
+  matchesPkgEntries,
+  parsePackageEntryHints
+} from './lib/pkg-entries.mjs';
 
-const VERSION = '0.6.0';
+const VERSION = '0.7.0';
 const DEFAULT_TIMEOUT_SEC = 300;
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -1666,430 +1676,6 @@ function listTrackedFilesInDir(scanRoot) {
   }
 }
 
-const REGEX_PREFIX_WORDS = new Set([
-  'return',
-  'throw',
-  'case',
-  'default',
-  'in',
-  'of',
-  'typeof',
-  'void',
-  'delete',
-  'await',
-  'yield',
-  'new',
-  'else',
-  'do',
-  'instanceof'
-]);
-
-const CONTROL_PAREN_WORDS = new Set(['if', 'while', 'for', 'with']);
-
-function lexJsSource(source) {
-  const len = source.length;
-  let out = '';
-  let code = '';
-  let i = 0;
-  let lastSig = '';
-  let lastWord = '';
-  let prevWord = '';
-  let canRegexAfterParen = false;
-  const parenControlStack = [];
-  const templateBraceDepths = [];
-
-  const canStartRegex = () => {
-    if (!lastSig) return true;
-    if (lastSig === ')' && canRegexAfterParen) return true;
-    if ('(,=:[!&|?;{}+-*%^~<>'.includes(lastSig)) return true;
-    if (REGEX_PREFIX_WORDS.has(lastWord)) return true;
-    return false;
-  };
-
-  const scanTemplateBody = () => {
-    while (i < len) {
-      const ch = source[i];
-      if (ch === '\\' && source[i + 1] === '\r' && source[i + 2] === '\n') {
-        out += '\\\r\n';
-        code += ' \r\n';
-        i += 3;
-        continue;
-      }
-      if (ch === '\\' && i + 1 < len) {
-        const nxt = source[i + 1];
-        out += ch + nxt;
-        code += nxt === '\n' ? ' \n' : '  ';
-        i += 2;
-        continue;
-      }
-      if (ch === '`') {
-        out += ch;
-        code += ch;
-        i += 1;
-        lastSig = '`';
-        prevWord = lastWord;
-        lastWord = '';
-        canRegexAfterParen = false;
-        return;
-      }
-      if (ch === '$' && source[i + 1] === '{') {
-        out += '${';
-        code += '${';
-        i += 2;
-        lastSig = '{';
-        prevWord = lastWord;
-        lastWord = '';
-        canRegexAfterParen = false;
-        templateBraceDepths.push(0);
-        return;
-      }
-      out += ch;
-      code += ch === '\n' ? '\n' : ' ';
-      i += 1;
-    }
-  };
-
-  while (i < len) {
-    const ch = source[i];
-    const next = source[i + 1];
-
-    // Single- or double-quoted string literal (handles CRLF line continuations)
-    if (ch === "'" || ch === '"') {
-      const quote = ch;
-      const quoteStart = i;
-      const codeStart = code.length;
-      out += ch;
-      code += ch;
-      i += 1;
-      let closed = false;
-      while (i < len) {
-        const c = source[i];
-        if (c === '\\' && source[i + 1] === '\r' && source[i + 2] === '\n') {
-          out += '\\\r\n';
-          code += ' \r\n';
-          i += 3;
-          continue;
-        }
-        if (c === '\\' && i + 1 < len) {
-          const nxt = source[i + 1];
-          out += c + nxt;
-          code += nxt === '\n' ? ' \n' : '  ';
-          i += 2;
-          continue;
-        }
-        out += c;
-        code += c === quote || c === '\n' ? c : ' ';
-        i += 1;
-        if (c === quote) {
-          closed = true;
-          break;
-        }
-        if (c === '\n') break;
-      }
-      if (!closed) {
-        // A JS string cannot span a raw newline, so an unclosed quote is not a string at all
-        // (e.g. the apostrophe in JSX text `<p>Don't</p>`). Unmask that span in `codeOnly` so
-        // declarations later on the same line are still seen. Every source char maps to exactly
-        // one `code` char here, so lengths (and line numbers) stay identical. `stripped` keeps
-        // its previous behavior so reference lookups are unchanged.
-        code = code.slice(0, codeStart) + ' ' + source.slice(quoteStart + 1, i);
-      }
-      lastSig = quote;
-      prevWord = lastWord;
-      lastWord = '';
-      canRegexAfterParen = false;
-      continue;
-    }
-
-    // Template literal
-    if (ch === '`') {
-      out += ch;
-      code += ch;
-      i += 1;
-      scanTemplateBody();
-      continue;
-    }
-
-    // Track braces inside template literal `${ ... }`
-    if (templateBraceDepths.length > 0) {
-      if (ch === '{') {
-        templateBraceDepths[templateBraceDepths.length - 1] += 1;
-      } else if (ch === '}') {
-        if (templateBraceDepths[templateBraceDepths.length - 1] === 0) {
-          templateBraceDepths.pop();
-          out += '}';
-          code += '}';
-          i += 1;
-          scanTemplateBody();
-          continue;
-        }
-        templateBraceDepths[templateBraceDepths.length - 1] -= 1;
-      }
-    }
-
-    // Line comment `// ...` (preserve newline)
-    if (ch === '/' && next === '/') {
-      i += 2;
-      while (i < len && source[i] !== '\n') i += 1;
-      continue;
-    }
-
-    // Block comment `/* ... */` (preserve newlines so line numbers remain exact)
-    if (ch === '/' && next === '*') {
-      out += ' ';
-      code += ' ';
-      i += 2;
-      while (i < len) {
-        if (source[i] === '*' && source[i + 1] === '/') {
-          i += 2;
-          break;
-        }
-        if (source[i] === '\n') {
-          out += '\n';
-          code += '\n';
-        }
-        i += 1;
-      }
-      continue;
-    }
-
-    // Regex literal `/.../flags` (never treat JSX closing `</Tag>`, `</>` or self-closing `/>` as regex)
-    if (ch === '/' && next && next !== '/' && next !== '*' && next !== '>' && source[i - 1] !== '<' && canStartRegex()) {
-      out += ch;
-      code += ch;
-      i += 1;
-      let inClass = false;
-      while (i < len) {
-        const c = source[i];
-        if (c === '\\' && i + 1 < len) {
-          const nxt = source[i + 1];
-          out += c + nxt;
-          code += nxt === '\n' ? ' \n' : '  ';
-          i += 2;
-          continue;
-        }
-        if (c === '[') inClass = true;
-        else if (c === ']') inClass = false;
-        out += c;
-        const closing = (c === '/' && !inClass) || c === '\n';
-        code += closing ? c : ' ';
-        i += 1;
-        if (closing) break;
-      }
-      lastSig = '/';
-      prevWord = lastWord;
-      lastWord = '';
-      canRegexAfterParen = false;
-      continue;
-    }
-
-    // Identifiers (property names after `.` like `obj.in` are NOT keyword regex prefixes)
-    if (/[A-Za-z_$]/.test(ch)) {
-      let word = ch;
-      i += 1;
-      while (i < len && /[A-Za-z0-9_$]/.test(source[i])) {
-        word += source[i];
-        i += 1;
-      }
-      out += word;
-      code += word;
-      const isMemberProp = lastSig === '.';
-      prevWord = lastWord;
-      lastWord = isMemberProp ? '' : word;
-      lastSig = word[word.length - 1];
-      canRegexAfterParen = false;
-      continue;
-    }
-
-    out += ch;
-    code += ch;
-    if (!/\s/.test(ch)) {
-      if (ch === '(') {
-        const isControlParen =
-          CONTROL_PAREN_WORDS.has(lastWord) || (lastWord === 'await' && prevWord === 'for');
-        parenControlStack.push(isControlParen);
-        canRegexAfterParen = false;
-      } else if (ch === ')') {
-        canRegexAfterParen = Boolean(parenControlStack.pop());
-      } else {
-        canRegexAfterParen = false;
-      }
-      lastSig = ch;
-      prevWord = lastWord;
-      lastWord = '';
-    }
-    i += 1;
-  }
-
-  return { stripped: out, codeOnly: code };
-}
-
-function stripJsComments(source) {
-  return lexJsSource(source).stripped;
-}
-
-function escapeRegExp(s) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function identifierRegex(name, flags = '') {
-  return new RegExp(`(?<![A-Za-z0-9_$])${escapeRegExp(name)}(?![A-Za-z0-9_$])`, flags);
-}
-
-function lineNumberAt(text, index) {
-  let line = 1;
-  for (let i = 0; i < index && i < text.length; i++) {
-    if (text.charCodeAt(i) === 10) line += 1;
-  }
-  return line;
-}
-
-function parsePackageEntryHints(pkgObj, includeScripts = true) {
-  const pathRefs = new Set();
-  const scriptRefs = new Set();
-  const collect = (val, bucket) => {
-    if (typeof val === 'string') {
-      const cleaned = val.trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
-      if (cleaned) bucket.add(cleaned);
-    } else if (Array.isArray(val)) {
-      for (const v of val) collect(v, bucket);
-    } else if (val && typeof val === 'object') {
-      for (const v of Object.values(val)) collect(v, bucket);
-    }
-  };
-  if (pkgObj) {
-    collect(pkgObj.main, pathRefs);
-    collect(pkgObj.module, pathRefs);
-    collect(pkgObj.types, pathRefs);
-    collect(pkgObj.typings, pathRefs);
-    collect(pkgObj.bin, pathRefs);
-    collect(pkgObj.exports, pathRefs);
-    if (includeScripts) collect(pkgObj.scripts, scriptRefs);
-  }
-  return {
-    paths: Array.from(pathRefs),
-    scripts: Array.from(scriptRefs)
-  };
-}
-
-const PKG_ROOT_PREFIX_RE = /^(?:(?:dist|build|lib|es|es6|esm|cjs|types|out|src)\/)+/i;
-const PKG_EXT_RE = /\.(?:[mc]?[jt]sx?|d\.[mc]?ts)$/i;
-
-function normalizePkgComparable(relPath) {
-  return String(relPath ?? '')
-    .trim()
-    .replace(/\\/g, '/')
-    .replace(/^(?:\.\/)+/, '')
-    .replace(PKG_ROOT_PREFIX_RE, '')
-    .replace(PKG_EXT_RE, '');
-}
-
-function matchesComparablePattern(patternComparable, targetComparable) {
-  if (!patternComparable || !targetComparable) return false;
-  if (patternComparable === targetComparable) return true;
-  if (patternComparable.includes('*')) {
-    // Collapse runs of `*` (`**`, `**/*`) into one `.+` so adjacent wildcards cannot backtrack catastrophically.
-    const regexStr = `^${patternComparable.split(/\*+/).map(escapeRegExp).join('.+')}$`;
-    return new RegExp(regexStr).test(targetComparable);
-  }
-  return false;
-}
-
-// Splits the body of an object literal (starting right after its `{`) into top-level entries.
-// Expects `codeOnly` text, where string/template/regex bodies are already masked, so only
-// real `{[(` / `)]}` brackets affect depth.
-function splitTopLevelObjectEntries(text, start) {
-  const parts = [];
-  let depth = 0;
-  let current = '';
-  for (let i = start; i < text.length; i += 1) {
-    const ch = text[i];
-    if (ch === '{' || ch === '[' || ch === '(') {
-      // Brackets never belong to a key: `method() {}` must read as `method`, not `method)`.
-      if (depth === 0) current += ' ';
-      depth += 1;
-      continue;
-    }
-    if (ch === '}' || ch === ']' || ch === ')') {
-      if (depth === 0) {
-        parts.push(current);
-        return parts;
-      }
-      depth -= 1;
-      continue;
-    }
-    if (ch === ',' && depth === 0) {
-      parts.push(current);
-      current = '';
-      continue;
-    }
-    // Only depth-0 text matters: an entry's key always sits before any nested bracket.
-    if (depth === 0) current += ch;
-  }
-  parts.push(current);
-  return parts;
-}
-
-function joinScriptCwd(cwd, dir) {
-  const next = posix.normalize(posix.join(cwd, String(dir).replace(/\\/g, '/')));
-  return next === '.' ? '' : next.replace(/\/$/, '');
-}
-
-function matchesPkgEntries(rel, entries) {
-  const normRel = rel.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
-  const relNoExt = normRel.replace(PKG_EXT_RE, '');
-  const relComparable = normalizePkgComparable(normRel);
-  const pathEntries = Array.isArray(entries) ? entries : entries?.paths ?? [];
-  const scriptEntries = Array.isArray(entries) ? [] : entries?.scripts ?? [];
-
-  for (const rawEntry of pathEntries) {
-    const entry = rawEntry.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
-    if (!entry) continue;
-    if (entry === normRel || entry.replace(PKG_EXT_RE, '') === relNoExt) return true;
-    if (matchesComparablePattern(normalizePkgComparable(entry), relComparable)) return true;
-  }
-
-  for (const rawScript of scriptEntries) {
-    // Walk `a && cd dir && node x.js` segment by segment so `cd`/`--cwd` prefixes resolve relative paths.
-    let cwd = '';
-    for (const segment of rawScript.split(/&&|\|\||;|\|/)) {
-      const words = segment.split(/[\s'"`()]+/).filter(Boolean);
-      if (words[0] === 'cd' && words[1]) {
-        cwd = joinScriptCwd(cwd, words[1]);
-        continue;
-      }
-      // `--cwd`/`--prefix`/`-C` only apply to their own command; `cd` carries over to later segments.
-      let segCwd = cwd;
-      for (let w = 0; w < words.length; w += 1) {
-        const word = words[w];
-        if (/^(?:--cwd|--prefix|-C)$/.test(word) && words[w + 1]) {
-          segCwd = joinScriptCwd(cwd, words[w + 1]);
-          w += 1;
-          continue;
-        }
-        const cwdFlag = /^--(?:cwd|prefix)=(.+)$/.exec(word);
-        if (cwdFlag) {
-          segCwd = joinScriptCwd(cwd, cwdFlag[1]);
-          continue;
-        }
-        const tok = word.replace(/^--[A-Za-z0-9_-]+=/, '').replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
-        if (!tok) continue;
-        // Only match script tokens that look like file paths (contain `/` or a JS/TS extension),
-        // so bare shell words like `node`, `test`, `build`, `dev` never hide `src/node.ts` or `src/build.ts`.
-        if (!tok.includes('/') && !PKG_EXT_RE.test(tok)) continue;
-        // Globs in scripts are lint/test/format targets (`eslint src/**/*.ts`), not entrypoints:
-        // treating them as patterns would mark every file live.
-        if (tok.includes('*')) continue;
-        // Inside `cd dir`/`--cwd dir`, the token only names a file under that directory.
-        const cand = segCwd ? posix.normalize(posix.join(segCwd, tok)) : tok;
-        if (cand === normRel || cand.replace(PKG_EXT_RE, '') === relNoExt) return true;
-        if (matchesComparablePattern(normalizePkgComparable(cand), relComparable)) return true;
-      }
-    }
-  }
-  return false;
-}
-
 function isPackagedFile(rel, pkgObj) {
   if (!Array.isArray(pkgObj?.files)) return false;
   for (const raw of pkgObj.files) {
@@ -2183,6 +1769,64 @@ function findStronglyConnectedComponents(nodes, adjMap) {
 }
 
 /**
+ * Follows `export * from './x'` and `export { a } from './x'` chains starting at public package
+ * entry files, so symbols re-exported through a barrel count as public API.
+ * Returns Map<rel, { all: boolean, names: Set<string>, via: string }>.
+ */
+function collectPublicReexports(scanRoot, srcRecords, entryFiles) {
+  const codeFileSet = new Set(srcRecords.map((r) => r.rel));
+  const strippedByRel = new Map(srcRecords.map((r) => [r.rel, r.stripped]));
+  const state = new Map();
+  const queue = [];
+  const mark = (rel, all, names, via) => {
+    let st = state.get(rel);
+    if (!st) {
+      st = { all: false, names: new Set(), via };
+      state.set(rel, st);
+    }
+    let changed = false;
+    if (all && !st.all) {
+      st.all = true;
+      changed = true;
+    }
+    for (const n of names) {
+      if (!st.all && !st.names.has(n)) {
+        st.names.add(n);
+        changed = true;
+      }
+    }
+    if (changed) queue.push(rel);
+  };
+  for (const rel of entryFiles) if (codeFileSet.has(rel)) mark(rel, true, [], rel);
+  const starRe = /export\s*\*\s*(as\s+[A-Za-z_$][\w$]*\s*)?from\s*['"]([^'"]+)['"]/g;
+  const namedRe = /export\s*(?:type\s*)?\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]/g;
+  let guard = 0;
+  while (queue.length > 0 && guard < 200000) {
+    guard += 1;
+    const rel = queue.shift();
+    const st = state.get(rel);
+    const text = strippedByRel.get(rel) ?? '';
+    for (const m of text.matchAll(starRe)) {
+      const target = resolveRelativeModule(scanRoot, rel, m[2], codeFileSet);
+      // `export * as ns` exposes every export; plain `export *` forwards whatever this file exposes.
+      if (target) mark(target, st.all || Boolean(m[1]), st.all ? [] : st.names, st.via);
+    }
+    for (const m of text.matchAll(namedRe)) {
+      const target = resolveRelativeModule(scanRoot, rel, m[2], codeFileSet);
+      if (!target) continue;
+      const names = [];
+      for (const part of m[1].split(',')) {
+        const [orig, alias] = part.trim().replace(/^type\s+/, '').split(/\s+as\s+/);
+        if (!orig) continue;
+        if (st.all || st.names.has((alias ?? orig).trim())) names.push(orig.trim());
+      }
+      if (names.length > 0) mark(target, false, names, st.via);
+    }
+  }
+  return state;
+}
+
+/**
  * Built-in zero-dependency JS/TS static fallback scanner.
  * Activates automatically when neither local knip nor local eslint is installed,
  * scanning all git-tracked JS/TS files across the repository (no hardcoded `src/` required),
@@ -2210,8 +1854,37 @@ function scanJsBuiltIn(
   const dynamicLookup = trapIndex.hasDynamicLookup;
   const flaggedFiles = new Set();
 
-  const matchesPkgEntry = (rel) => matchesPkgEntries(rel, allPkgEntries);
-  const matchesPublicPkgEntry = (rel) => matchesPkgEntries(rel, publicPkgEntries);
+  // Monorepos: nested package.json files (workspaces, packages/*, apps/*) are entrypoints for
+  // their own directory; non-private ones also define public API for the export check.
+  const nestedPkgs = collectNestedPackages(textMap);
+  const matchesPkgEntry = (rel) => matchesPkgEntries(rel, allPkgEntries) || Boolean(matchesNestedPackageEntry(rel, nestedPkgs));
+  const publicNestedPkgs = nestedPkgs.filter((p) => !p.private);
+  const matchesPublicPkgEntry = (rel) =>
+    matchesPkgEntries(rel, publicPkgEntries) || Boolean(matchesNestedPackageEntry(rel, publicNestedPkgs, { publicOnly: true }));
+  const publicEntryFiles = srcRecords.map((r) => r.rel).filter((rel) => matchesPublicPkgEntry(rel));
+  const publicReexports = collectPublicReexports(scanRoot, srcRecords, publicEntryFiles);
+  const publicViaReexport = (rel, sym) => {
+    const st = publicReexports.get(rel);
+    if (!st || st.via === rel) return null;
+    return st.all || st.names.has(sym) ? st.via : null;
+  };
+
+  // Fallback HIGH needs proof beyond "no importers, no textual mention" (see lib/orphan-proof.mjs).
+  // A convention-loading framework in the root manifest blocks the whole repo; one declared by a
+  // nested package (e.g. Docusaurus in dev-docs/package.json) blocks only that package's directory.
+  const repoBlocker = repoHighBlocker({ conventionLoaders: findConventionLoaders([pkgObj]) });
+  const packageBlockers = nestedPkgs
+    .map((pkg) => ({ dir: pkg.dir, reason: repoHighBlocker({ conventionLoaders: findConventionLoaders([pkg.manifest]) }) }))
+    .filter((b) => b.reason);
+  const loaderScopes = findLoaderScopes(nonTestCode, (rel) => jsImportGraph.importsMap.get(rel) ?? []);
+  const recordByRel = new Map(srcRecords.map((r) => [r.rel, r]));
+  const highBlockerFor = (rel) => {
+    if (repoBlocker) return repoBlocker;
+    const pkgBlocker = packageBlockers.find((b) => rel.startsWith(`${b.dir}/`));
+    if (pkgBlocker) return `${pkgBlocker.reason} (${pkgBlocker.dir}/package.json)`;
+    const rec = recordByRel.get(rel);
+    return fileHighBlocker(rel, rec?.codeOnly ?? rec?.stripped ?? '', rec?.content ?? '') ?? loaderBlocker(rel, loaderScopes);
+  };
 
   // 1a. Orphan file check across resolved import graph AND ALL tracked text files
   //     (using comment-stripped JS/TS code so commented-out imports never hide dead files)
@@ -2255,11 +1928,14 @@ function scanJsBuiltIn(
       }
       flaggedFiles.add(rel);
       const hasDirectTrap = hints.some((h) => !GLOBAL_DYNAMIC_HINT_RE.test(h));
-      fileCandidates.push({
-        file: rel,
-        classification: hasDirectTrap ? 'likely-trap' : hints.length > 0 ? 'needs-review' : 'candidate-dead',
-        hints
-      });
+      const classification = hasDirectTrap ? 'likely-trap' : hints.length > 0 ? 'needs-review' : 'candidate-dead';
+      const candidate = { file: rel, classification, hints };
+      if (classification === 'candidate-dead') {
+        const blocker = highBlockerFor(rel);
+        if (blocker) candidate.highBlocker = blocker;
+        else candidate.provenOrphan = true;
+      }
+      fileCandidates.push(candidate);
     }
   }
 
@@ -2331,15 +2007,15 @@ function scanJsBuiltIn(
 
     if (!hasExternalCaller) {
       const sorted = [...comp].sort();
+      // One blocked member blocks the whole cycle: the members are only dead together.
+      const cycleBlocker = sorted.map((rel) => highBlockerFor(rel)).find(Boolean) ?? null;
       for (const rel of sorted) {
         flaggedFiles.add(rel);
         const peers = sorted.filter((p) => p !== rel).join(', ');
         const hints = [`Isolated mutual cycle with ${peers} (0 external references)`, ...globalHints];
-        fileCandidates.push({
-          file: rel,
-          classification: globalHints.size > 0 ? 'needs-review' : 'candidate-dead',
-          hints
-        });
+        const candidate = { file: rel, classification: globalHints.size > 0 ? 'needs-review' : 'candidate-dead', hints };
+        if (cycleBlocker) candidate.highBlocker = cycleBlocker;
+        fileCandidates.push(candidate);
       }
     }
   }
@@ -2401,8 +2077,11 @@ function scanJsBuiltIn(
         const minSelf = cjsExportedNames.has(sym) ? 2 : 1;
         if (selfMatches <= minSelf) {
           const expHints = [];
+          const reexportedVia = publicViaReexport(rec.rel, sym);
           if (matchesPublicPkgEntry(rec.rel)) {
             expHints.push('Exported from package.json public entrypoint (verify external consumers)');
+          } else if (reexportedVia) {
+            expHints.push(`Re-exported through package.json public entrypoint ${reexportedVia} (verify external consumers)`);
           }
           if (dynamicLookup) {
             expHints.push('Repo contains computed bracket property lookups');
@@ -3421,7 +3100,9 @@ async function cmdScan(flags) {
   for (const c of fileCandidates) {
     const normFile = normalizeRelPath(c.file);
     const hints = Array.isArray(c.hints) ? [...c.hints] : [];
+    // Fallback HIGH: an isolated dead cycle or a proven orphan, with no blocker from lib/orphan-proof.mjs.
     const isIsolatedCycle = hints.some((h) => /Isolated mutual cycle/i.test(h));
+    const isProvenDead = (isIsolatedCycle || c.provenOrphan === true) && !c.highBlocker;
     const hasGlobalDynamic = hints.some((h) => GLOBAL_DYNAMIC_HINT_RE.test(h));
     const directTrapHints = hints.filter(
       (h) => !/Isolated mutual cycle/i.test(h) && !GLOBAL_DYNAMIC_HINT_RE.test(h)
@@ -3437,9 +3118,14 @@ async function cmdScan(flags) {
       hasGlobalDynamic,
       hasDynamicLookup: false,
       isRuntimeDispatchPath,
-      isIsolatedCycle,
+      isIsolatedCycle: isProvenDead,
       isUnscanned
     });
+    if (isFallback && c.highBlocker && confidence === 'MEDIUM') {
+      hints.push(`Not proven dead in fallback mode (capped at MEDIUM): ${c.highBlocker}`);
+    }
+    delete c.highBlocker;
+    delete c.provenOrphan;
     c.hints = hints;
     c.confidence = confidence;
     c.action = action;
